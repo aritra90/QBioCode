@@ -108,21 +108,81 @@ def cell_matrix(df: pd.DataFrame, value: str) -> pd.DataFrame:
     return df.pivot_table(index=CELL, columns="model", values=value)
 
 
+#: The validation score the protocol selects on, and its tie-break -- exactly
+#: ``fair_selection``'s defaults (``validation_col='tuning_score'``,
+#: ``tiebreak_col='val_auc'``). ``tuning_score`` is the validation score in the run's
+#: ``tuning_metric``, which here is balanced accuracy: the SAME metric as the test
+#: column, so validation and test are compared like for like. ``val_auc`` is only a
+#: tie-break. Balanced accuracy on a small validation fold takes few distinct values, and
+#: ~29% of benchmark cells have a tied best ``tuning_score``.
+VALIDATION_COL, TIEBREAK_COL = "tuning_score", "val_auc"
+#: ``fair_selection``'s tie tolerance.
+TIE_ATOL = 1e-12
+
+
+def validation_matrix(df: pd.DataFrame) -> pd.DataFrame:
+    """``[cell x (column, model)]``: :data:`VALIDATION_COL` and :data:`TIEBREAK_COL`.
+
+    What every ``val`` argument in this module takes. Use ``val[VALIDATION_COL]`` for the
+    validation score alone.
+    """
+    return pd.concat({VALIDATION_COL: cell_matrix(df, VALIDATION_COL),
+                      TIEBREAK_COL: cell_matrix(df, TIEBREAK_COL)}, axis=1)
+
+
 def validation_envelope(test: pd.DataFrame, val: pd.DataFrame,
                         arms) -> pd.Series:
     """Per cell, the test score of the arm with the best validation score among ``arms``.
 
-    This is the protocol's own rule (``fair_selection`` ``selection='validation'``)
-    reduced to one side: validation rows are disjoint from test rows, so the chosen arm's
-    test score carries no winner's curse. Reimplemented here -- rather than read out of
-    ``WinnerReport`` -- because the central question of this analysis is what happens when
-    the *arm list* changes, which means calling it on arbitrary subsets.
+    The protocol's own rule (``fair_selection._validation_side_scores``) on one side:
+    best ``tuning_score``, ties within :data:`TIE_ATOL` narrowed by ``val_auc``, and a tie
+    that remains scores the MEAN test score of the tied arms. The validation rows are
+    disjoint from the test rows, so the chosen arm's test score carries no winner's
+    curse. Reimplemented here -- rather than read out of ``WinnerReport`` -- because the
+    central question of this analysis is what happens when the *arm list* changes, which
+    means calling it on arbitrary subsets.
+
+    ``val`` is :func:`validation_matrix`. A cell where no arm has both scores is NaN.
     """
     arms = list(arms)
-    v = val[arms].to_numpy(float)
+    v = val[VALIDATION_COL][arms].to_numpy(float)
+    tb = val[TIEBREAK_COL][arms].to_numpy(float)
     t = test[arms].to_numpy(float)
-    pick = np.nanargmax(v, axis=1)
-    return pd.Series(t[np.arange(len(t)), pick], index=test.index, name="+".join(arms))
+    ok = np.isfinite(v) & np.isfinite(t)
+    v = np.where(ok, v, -np.inf)
+    top = v.max(axis=1, keepdims=True)
+    tied = ok & np.isclose(v, top, rtol=0.0, atol=TIE_ATOL)
+    # Narrow ties by val_auc, unless a tied arm has none (then the tie stands).
+    multi = tied.sum(axis=1) > 1
+    breakable = multi & ~(tied & ~np.isfinite(tb)).any(axis=1)
+    tbm = np.where(tied, tb, -np.inf)
+    best_tb = tbm.max(axis=1, keepdims=True)
+    narrowed = tied & np.isclose(tbm, best_tb, rtol=0.0, atol=TIE_ATOL)
+    tied = np.where(breakable[:, None], narrowed, tied)
+    held = np.where(tied, t, np.nan)
+    with np.errstate(invalid="ignore"):
+        score = np.nanmean(held, axis=1)
+    score[~ok.any(axis=1)] = np.nan
+    return pd.Series(score, index=test.index, name="+".join(arms))
+
+
+def validation_pick_labels(test: pd.DataFrame, val: pd.DataFrame, arms) -> pd.Series:
+    """Per cell, the arm :func:`validation_envelope` picks; ``a|b`` for a tie that stands."""
+    arms = list(arms)
+    out = []
+    for (cell, trow), (_, vrow), (_, brow) in zip(
+            test[arms].iterrows(), val[VALIDATION_COL][arms].iterrows(),
+            val[TIEBREAK_COL][arms].iterrows()):
+        cand = [a for a in arms if np.isfinite(vrow[a]) and np.isfinite(trow[a])]
+        if not cand:
+            out.append(""); continue
+        top = max(vrow[a] for a in cand)
+        tied = [a for a in cand if abs(vrow[a] - top) <= TIE_ATOL]
+        if len(tied) > 1 and all(np.isfinite(brow[a]) for a in tied):
+            best = max(brow[a] for a in tied)
+            tied = [a for a in tied if abs(brow[a] - best) <= TIE_ATOL]
+        out.append("|".join(sorted(tied)))
+    return pd.Series(out, index=test.index, name="pick")
 
 
 def per_dataset_delta(test: pd.DataFrame, val: pd.DataFrame,
@@ -217,24 +277,51 @@ def load_merged(path: Path | str, *, strict: bool = True) -> pd.DataFrame:
 
 
 def validation_reliability(df: pd.DataFrame, arms=None) -> pd.Series:
-    """Per arm, Spearman rho between a cell's validation score and its test score.
+    """Per CELL, Spearman rho across the arms between validation and test balanced accuracy.
 
-    The precondition of the whole winner analysis, and not a given. Selection by
-    validation is only meaningful where validation ranks predict test ranks; where rho
-    is near zero the rule picks noise, and "arm X won" describes the draw rather than
-    the arm. Reported per corpus rather than pooled, because this is exactly what
-    differs between them.
+    The precondition of the whole winner analysis, and not a given. Selection picks one
+    arm per cell (dataset x embedding x split) from validation alone, so what it needs is
+    that, *within a cell*, validation ranks the arms the way test does. That is what this
+    measures: one rho per cell, over that cell's arms, validation ``tuning_score`` against
+    test ``balanced_accuracy`` (same metric). Where it is near zero the rule picks noise,
+    and "arm X won" describes the draw rather than the arm.
+
+    An earlier version correlated each arm's scores across ALL cells of a corpus. That
+    mostly measured dataset difficulty -- an easy dataset scores high on both -- and gave
+    +0.87 on the tabular corpus where the per-cell figure is about +0.46. A cell whose
+    validation scores are all equal has no rank and gives NaN.
+
+    Returns:
+        One rho per cell, indexed by :data:`CELL`.
     """
     arms = list(arms or (list(CLASSICAL_ARMS) + list(QUANTUM_ARMS)))
-    test, val = cell_matrix(df, "balanced_accuracy"), cell_matrix(df, "val_auc")
+    test = cell_matrix(df, "balanced_accuracy").reindex(columns=arms)
+    val = cell_matrix(df, VALIDATION_COL).reindex(columns=arms)
+    ok = test.notna().all(axis=1) & val.notna().all(axis=1)
+    t, v = test[ok], val[ok]
+    rho = [pd.Series(a).corr(pd.Series(b), method="spearman")
+           for a, b in zip(t.to_numpy(float), v.to_numpy(float))]
+    return pd.Series(rho, index=t.index, name="val_to_test_rho")
+
+
+def arm_agreement(df: pd.DataFrame, arms=None) -> pd.Series:
+    """Per arm, mean over datasets of the within-dataset rho between validation and test.
+
+    The per-arm view, with dataset difficulty removed: for one arm and one dataset, does a
+    split where it validates higher also test higher? Answers whether an arm's own
+    validation score is informative, which selection does not need but tuning does.
+    """
+    arms = list(arms or (list(CLASSICAL_ARMS) + list(QUANTUM_ARMS)))
+    test = cell_matrix(df, "balanced_accuracy")
+    val = cell_matrix(df, VALIDATION_COL)
     out = {}
     for arm in arms:
-        if arm not in test.columns or arm not in val.columns:
+        if arm not in test.columns:
             continue
-        ok = test[arm].notna() & val[arm].notna()
-        if ok.sum() >= 5:
-            out[arm] = test.loc[ok, arm].corr(val.loc[ok, arm], method="spearman")
-    return pd.Series(out, name="val_to_test_rho").sort_values(ascending=False)
+        per_ds = [test.loc[ds, arm].corr(val.loc[ds, arm], method="spearman")
+                  for ds in test.index.get_level_values(0).unique()]
+        out[arm] = np.nanmean(per_ds)
+    return pd.Series(out, name="within_dataset_rho").sort_values(ascending=False)
 
 
 def cluster_of(datasets, repo: Path | str = None, mapping=None) -> pd.Series:
@@ -295,7 +382,8 @@ def load_regiona(path: Path | str) -> pd.DataFrame:
     restricted to the cells both of its sides have.
     """
     df = pd.read_csv(Path(path), low_memory=False)
-    missing = {"run", "corpus", "measurement", "model", "val_auc"} - set(df.columns)
+    missing = {"run", "corpus", "measurement", "model", VALIDATION_COL,
+               TIEBREAK_COL} - set(df.columns)
     if missing:
         raise ValueError(f"{path}: no {sorted(missing)} column(s) -- not written by "
                          f"merge_regiona.py")
@@ -325,35 +413,51 @@ def paired_by_dataset(a: pd.Series, b: pd.Series) -> pd.DataFrame:
             .rename(columns={"mean": "diff", "size": "cells"}))
 
 
+def add_arm(test: pd.DataFrame, val: pd.DataFrame, df: pd.DataFrame, model: str,
+            as_arm: str = None):
+    """``test``/``val`` with ``model`` (a row label of ``df``) added as column ``as_arm``.
+
+    ``val`` is :func:`validation_matrix`-shaped; both of its columns are filled. A cell
+    ``model`` has not reached is NaN. Returns new frames; the inputs are untouched.
+    """
+    as_arm = as_arm or model
+    test, val = test.copy(), val.copy()
+    test[as_arm] = cell_series(df, model, "balanced_accuracy").reindex(test.index)
+    for col in (VALIDATION_COL, TIEBREAK_COL):
+        val[(col, as_arm)] = cell_series(df, model, col).reindex(val.index)
+    return test, val.sort_index(axis=1)
+
+
 def replace_arm(test: pd.DataFrame, val: pd.DataFrame, arm: str,
-                new_test: pd.Series, new_val: pd.Series):
-    """``test``/``val`` with ``arm``'s column replaced on the cells ``new_*`` cover.
+                df: pd.DataFrame, model: str):
+    """``test``/``val`` with ``arm``'s column replaced by ``model`` on the cells it reached.
 
     Returns ``(test, val, covered)``: copies with the replacement, and the index of the
     cells it reached. A cell the new run has not reached keeps nothing of either -- the
     caller restricts to ``covered``, so "before" and "after" are the same cells.
     """
-    covered = (new_test.index.intersection(new_val.index)
-               .intersection(test.index))
+    new_t = cell_series(df, model, "balanced_accuracy")
+    new_v = {c: cell_series(df, model, c) for c in (VALIDATION_COL, TIEBREAK_COL)}
+    covered = new_t.index.intersection(test.index)
+    for s in new_v.values():
+        covered = covered.intersection(s.index)
     test, val = test.copy(), val.copy()
-    test.loc[covered, arm] = new_test.loc[covered].values
-    val.loc[covered, arm] = new_val.loc[covered].values
+    test.loc[covered, arm] = new_t.loc[covered].values
+    for col, s in new_v.items():
+        val.loc[covered, (col, arm)] = s.loc[covered].values
     return test, val, covered
 
 
 def validation_pick(df: pd.DataFrame, models, value: str = "balanced_accuracy"):
-    """Per cell, ``(test, val)`` of whichever of ``models`` has the best validation score.
+    """Per cell, the test score of whichever of ``models`` the protocol's rule picks.
 
-    The protocol's own selection rule, applied across the measurements of one arm: it
-    picks a measurement per cell from validation alone, so its test score is as honest
-    as any single arm's. Only cells where every one of ``models`` landed are kept --
-    picking among whatever has finished would favour the cheap measurement.
+    Applied across the measurements of one arm: it picks a measurement per cell from
+    validation alone (:func:`validation_envelope`), so its test score is as honest as any
+    single arm's. Only cells where every one of ``models`` landed are kept -- picking
+    among whatever has finished would favour the cheap measurement.
     """
     test = pd.concat({m: cell_series(df, m, value) for m in models}, axis=1).dropna()
-    val = pd.concat({m: cell_series(df, m, "val_auc") for m in models}, axis=1).dropna()
+    val = pd.concat({col: pd.concat({m: cell_series(df, m, col) for m in models}, axis=1)
+                     for col in (VALIDATION_COL, TIEBREAK_COL)}, axis=1).dropna()
     both = test.index.intersection(val.index)
-    test, val = test.loc[both], val.loc[both]
-    pick = np.nanargmax(val.to_numpy(float), axis=1)
-    rows = np.arange(len(test))
-    return (pd.Series(test.to_numpy(float)[rows, pick], index=both),
-            pd.Series(val.to_numpy(float)[rows, pick], index=both))
+    return validation_envelope(test.loc[both], val.loc[both], list(models))
