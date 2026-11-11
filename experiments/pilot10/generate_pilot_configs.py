@@ -135,7 +135,11 @@ def backend_for(n_features, embed_above=EMBEDDING_MIN_FEATURES):
     embeds every width the statevector cannot take, so no job needs MPS.
     """
     if n_features > embed_above:
-        return "statevector_simulator", N_COMPONENTS, "['pca', 'umap']"
+        # --n-components can put the embedding itself past the statevector band (24);
+        # it then runs on MPS like any other width there.
+        bk = ("mps_simulator" if N_COMPONENTS > STATEVECTOR_MAX_QUBITS
+              else "statevector_simulator")
+        return bk, N_COMPONENTS, "['pca', 'umap']"
     if n_features > STATEVECTOR_MAX_QUBITS:
         return "mps_simulator", n_features, "['none']"
     return "statevector_simulator", n_features, "['none']"
@@ -839,7 +843,9 @@ def build(idx, folder, csv, rows, feats, why, n_iter=ITER_DEFAULT,
         bandnote = EMBED_NOTE.format(w=feats, minf=embed_above, nc=N_COMPONENTS)
         reason = (
             f"embedded from {feats} features to {N_COMPONENTS} components, "
-            f"so the circuits are {N_COMPONENTS}-qubit and exact."
+            f"so the circuits are {N_COMPONENTS}-qubit"
+            + (" and exact." if N_COMPONENTS <= STATEVECTOR_MAX_QUBITS
+               else ", on MPS.")
         )
     else:
         bandnote = BAND_NOTE[backend].format(
@@ -1214,8 +1220,14 @@ def projection_width(qubits, measurement):
     return 3 * n
 
 
+#: Projection backends a manifest run may name for pqk/qpl (--projection-backend).
+#: qbiocode.utils.projection.SUPPORTED_BACKENDS has more; these are the two this
+#: experiment uses, and 'aer_mps' is the one that reaches 24 qubits.
+PROJECTION_BACKENDS = ("statevector", "aer_mps")
+
+
 def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
-                          qpl_heads=None, qubits=None):
+                          qpl_heads=None, qubits=None, projection_backend=None):
     """YAML a job appends to configure its projection arms, or "" when nothing changes.
 
     Empty for a run that sets none of these options and runs no qpl, so its configs stay
@@ -1231,19 +1243,40 @@ def quantum_variant_block(arms, *, quantum_space="default", measurement=None,
             help" is a paired comparison on identical splits. None leaves it at the
             function default, rdm1, and out of the search.
         qpl_heads (list or None): qpl's downstream models (default catboost, tabpfn).
+        projection_backend (str or None): the projector pqk/qpl run on, for every
+            measurement. None keeps the old rule: rdm1 on the estimator path, the 2-RDM
+            on the statevector. 'aer_mps' also removes 'full' from the entanglement
+            search: an MPS cannot compress an all-to-all circuit, and at 16 qubits
+            'full' already costs 75x 'linear' (ENTANGLEMENT_BY_BACKEND).
     """
     proj = [a for a in arms if a in PROJECTION_ARMS]
     if not proj or (quantum_space == "default" and measurement is None
-                    and qpl_heads is None and "qpl" not in proj):
+                    and qpl_heads is None and projection_backend is None
+                    and "qpl" not in proj):
         return ""
-    base = (WIDE_QUANTUM_SPACE if quantum_space == "wide" else DEFAULT_PROJECTION_SPACE)
+    base = dict(WIDE_QUANTUM_SPACE if quantum_space == "wide" else DEFAULT_PROJECTION_SPACE)
+    if projection_backend == "aer_mps":
+        base["entanglement"] = [e for e in base["entanglement"] if e != "full"]
     out = ["",
            "# ---------------------------------------------------------------------------",
            "# Projection arms, as this run configured them: --quantum-space "
            f"{quantum_space}" + (f", --measurement {measurement}" if measurement else ""),
            "# Appended after the template's quantum blocks, so these keys win.",
            "# ---------------------------------------------------------------------------"]
-    if measurement and measurement != "rdm1":
+    if projection_backend:
+        out += [f"# --projection-backend {projection_backend}: every measurement is projected",
+                "# by qbiocode.utils.projection" + (
+                    ", on Aer's matrix-product-state simulator. 'full' entanglement"
+                    if projection_backend == "aer_mps" else "."),
+                *(["# is out of the search (an MPS cannot compress it)."]
+                  if projection_backend == "aer_mps" else []),
+                f"projection_backend: '{projection_backend}'",
+                "# The projector IS the simulator here, so the job's backend must be the",
+                "# local noiseless one. compute_pqk/compute_qpl refuse a local projector",
+                "# under 'mps_simulator' (Aer, which could carry a noise model the",
+                "# projector would silently ignore), and every trial would fail.",
+                "backend: 'statevector_simulator'"]
+    elif measurement and measurement != "rdm1":
         out += ["# The 2-RDM is measured off the statevector, so the projection runs on the",
                 "# local projector instead of the hand-built estimator path (which builds",
                 "# single-qubit observables only). The two agree exactly on rdm1:",
@@ -1371,6 +1404,7 @@ def _manifest_protocol(body, *, run_id, split_dir, iteration, repeat, fold, n_tr
 def build_manifest_job(idx, total, ds, emb, group, classical, quantum, iteration, repeat,
                        fold, *, run_root, run_id, split_dir, n_trials, qnn_readout,
                        embedding_cache, why, embed_above=EMBEDDING_MIN_FEATURES,
+                       projection_backend=None,
                        n_features=None, quantum_space="default", measurement=None,
                        qpl_heads=None):
     """(name, body) of one manifest-mode job: ``group`` of dataset ``ds`` (curated_dataset's
@@ -1393,7 +1427,7 @@ def build_manifest_job(idx, total, ds, emb, group, classical, quantum, iteration
     _, qubits, _ = backend_for(ds["feats"], embed_above)
     block = quantum_variant_block(quantum, quantum_space=quantum_space,
                                   measurement=measurement, qpl_heads=qpl_heads,
-                                  qubits=qubits)
+                                  qubits=qubits, projection_backend=projection_backend)
     if block:
         # REPLACE the template's entries for these keys rather than append after them.
         # A second gridsearch_pqk_args is legal YAML -- the later wins -- but qprofiler
@@ -1452,10 +1486,18 @@ def main_manifest(ap, args):
                      f"directory (got {getattr(args, flag)!r})")
     if args.n_trials < 2:
         ap.error(f"--n-trials must be at least 2 to be a search at all, got {args.n_trials}")
-    if args.embed_above < N_COMPONENTS:
-        ap.error(f"--embed-above must be at least {N_COMPONENTS} (the embedding has "
-                 f"{N_COMPONENTS} components, so it cannot shrink a narrower dataset); "
-                 f"got {args.embed_above}")
+    global N_COMPONENTS
+    if args.n_components < 2:
+        ap.error(f"--n-components must be at least 2, got {args.n_components}")
+    N_COMPONENTS = args.n_components
+    # A dataset is embedded when it has MORE than --embed-above features, so the narrowest
+    # one embedded has embed_above + 1. An embedding cannot widen it: PCA has at most as
+    # many components as features.
+    if args.embed_above + 1 < N_COMPONENTS:
+        ap.error(f"--embed-above must be at least {N_COMPONENTS - 1}: the embedding has "
+                 f"{N_COMPONENTS} components, and PCA cannot produce more components than "
+                 f"a dataset has features (the narrowest embedded dataset has "
+                 f"--embed-above + 1); got {args.embed_above}")
     split_dir = os.path.abspath(args.split_dir)
     datasets_root = os.path.abspath(args.datasets_root)
     run_root = os.path.abspath(os.path.join(args.runs_dir or RUNS_CV_DIR, args.run_id))
@@ -1525,6 +1567,10 @@ def main_manifest(ap, args):
             print(f"skipping {dataset_id}: no manifest {dataset_id}.json in {split_dir}")
             continue
         ds = curated_dataset(dataset_id, datasets_root)
+        if args.min_features and ds["feats"] < args.min_features:
+            print(f"skipping {dataset_id}: {ds['feats']} features, below --min-features "
+                  f"{args.min_features}")
+            continue
         if manifest["sha256"] and ds["sha256"] and manifest["sha256"] != ds["sha256"]:
             ap.error(f"{dataset_id}: the manifest pins sha256 {manifest['sha256'][:12]}..., "
                      f"meta.yaml says {ds['sha256'][:12]}...: not the same file")
@@ -1575,7 +1621,8 @@ def main_manifest(ap, args):
                         n_trials=args.n_trials, qnn_readout=args.qnn_readout,
                         embedding_cache=cache, why=why, embed_above=args.embed_above,
                         n_features=args.n_features, quantum_space=args.quantum_space,
-                        measurement=args.measurement, qpl_heads=qpl_heads)
+                        measurement=args.measurement, qpl_heads=qpl_heads,
+                        projection_backend=args.projection_backend)
                     path = os.path.join(ds_dir, f"{name}.yaml")
                     with open(path, "w") as fh:
                         fh.write(body)
@@ -1755,8 +1802,20 @@ def main():
                       help="comma-separated arms; the classical group stays whole unless "
                            "classical arms are named (default: qsvc, pqk and the classical "
                            "group; add qnn or vqc by naming them, e.g. qsvc,pqk,qnn)")
+    fold.add_argument("--n-components", type=int, default=N_COMPONENTS, metavar="D",
+                      help=f"width of the pca/umap embedding, i.e. the qubit count of an "
+                           f"embedded dataset (default {N_COMPONENTS}). Past "
+                           f"{STATEVECTOR_MAX_QUBITS} the embedded jobs run on MPS; "
+                           "--embed-above must then be at least D-1")
+    fold.add_argument("--min-features", type=int, default=None, metavar="P",
+                      help="skip datasets with fewer than P raw features (e.g. 14 keeps "
+                           "only the widths the statevector band does not already cover)")
+    fold.add_argument("--projection-backend", choices=PROJECTION_BACKENDS, default=None,
+                      help="the projector pqk/qpl run on, for every measurement. aer_mps "
+                           "(Aer matrix-product state) is what reaches 24 qubits, and drops "
+                           "'full' from the entanglement search")
     fold.add_argument("--embed-above", type=int, default=EMBEDDING_MIN_FEATURES,
-                      help="embed (pca and umap, to 8 components) every dataset with more "
+                      help="embed (pca and umap, to --n-components) every dataset with more "
                            f"features than this (default {EMBEDDING_MIN_FEATURES}, which "
                            "leaves 14-20 features on MPS; 13 embeds every width the "
                            "statevector cannot take)")
@@ -1794,7 +1853,8 @@ def main():
 
     manifest_only = ("split_dir", "datasets_root", "run_id", "n_trials", "wall", "datasets",
                      "datasets_file", "models", "splits", "qnn_readout", "splits_per_job",
-                     "n_features", "measurement", "qpl_heads")
+                     "n_features", "measurement", "qpl_heads", "min_features",
+                     "projection_backend")
     if args.split_mode == "manifest":
         # The reverse of the refusal below: internal-mode knobs mean nothing here, and a
         # silently ignored --n-trials-quantum or --budget-hours would be a wrong run.
@@ -1819,6 +1879,8 @@ def main():
     # value, since internal mode has no projection-arm rewrite to apply it to.
     if args.quantum_space != "default":
         given.append("--quantum-space")
+    if args.n_components != N_COMPONENTS:
+        given.append("--n-components")
     if given:
         ap.error(f"{', '.join(given)} only apply with --split-mode manifest")
     if args.runs_dir is None:

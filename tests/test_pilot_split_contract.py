@@ -1343,9 +1343,14 @@ class TestEmbedAboveAndTheDefaultArms:
 
     def test_embed_above_below_the_embedding_width_is_refused(self, generator, monkeypatch,
                                                               tmp_path):
+        """The narrowest embedded dataset has --embed-above + 1 features, and PCA cannot
+        give it more components than that. At 8 components, 6 is refused (7 features ->
+        8 components); 7 is the boundary and is legal (8 -> 8 is a full-rank rotation)."""
         with pytest.raises(SystemExit):
             _manifest_run(generator, monkeypatch, tmp_path, "--datasets", "labor",
-                          "--embed-above", "7")
+                          "--embed-above", "6")
+        _manifest_run(generator, monkeypatch, tmp_path / "ok", "--datasets", "labor",
+                      "--embed-above", "7")
 
 
 class TestCollateGatesOnlyStableCharacteristics:

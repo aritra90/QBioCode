@@ -304,3 +304,109 @@ class TestTabpfnLeftOutWhenTheProjectionIsTooWide:
         with pytest.raises(ValueError, match="no head can run"):
             gen.quantum_variant_block(["qpl"], measurement="rdm2", qubits=11,
                                       qpl_heads=["tabpfn"])
+
+
+class TestAerMpsProjection:
+    """--projection-backend aer_mps, for the 24-qubit Region A run. Two failures it pins:
+    'full' entanglement left in an MPS search (an MPS cannot compress it -- a trial that
+    draws it kills the job), and a job still on backend 'mps_simulator', which
+    compute_pqk refuses alongside a local projector, so every trial failed."""
+
+    def test_the_backend_is_written_for_every_measurement(self, gen):
+        for m in (None, "rdm1", "rdm2_nn", "rdm2"):
+            y = _parse(gen.quantum_variant_block(["pqk"], measurement=m,
+                                                 projection_backend="aer_mps"))
+            assert y["projection_backend"] == "aer_mps"
+            assert y["backend"] == "statevector_simulator"
+
+    def test_full_is_out_of_the_mps_search(self, gen):
+        y = _parse(gen.quantum_variant_block(["pqk", "qpl"], quantum_space="wide",
+                                             projection_backend="aer_mps"))
+        for arm in ("pqk", "qpl"):
+            ent = y[f"gridsearch_{arm}_args"]["entanglement"]
+            assert "full" not in ent and {"linear", "pairwise", "circular"} <= set(ent)
+
+    def test_without_it_nothing_changes(self, gen):
+        """The 8-qubit runs: rdm2 on the statevector, rdm1 on the estimator path."""
+        assert _parse(gen.quantum_variant_block(["pqk"], measurement="rdm2"))[
+            "projection_backend"] == "statevector"
+        assert "projection_backend" not in _parse(
+            gen.quantum_variant_block(["pqk"], measurement="rdm1"))
+        assert "full" in _parse(gen.quantum_variant_block(["pqk"], quantum_space="wide"))[
+            "gridsearch_pqk_args"]["entanglement"]
+
+
+class TestWideEmbedding:
+    """--n-components 24 --embed-above 23 --min-features 14, through the real generator."""
+
+    @pytest.fixture(scope="class")
+    def run(self, tmp_path_factory):
+        import hashlib
+        import subprocess
+        import sys
+
+        import numpy as np
+        import pandas as pd
+
+        root = tmp_path_factory.mktemp("d24")
+        rng = np.random.default_rng(0)
+        for name, p in (("pmlb__w30", 30), ("pmlb__w18", 18), ("pmlb__w8", 8)):
+            d = root / "datasets" / name
+            d.mkdir(parents=True)
+            X = rng.normal(size=(60, p))
+            y = (X[:, 0] > 0).astype(int)
+            f = pd.DataFrame(X, columns=[f"f{i}" for i in range(p)])
+            f["label"] = y
+            f.to_csv(d / f"{name}.csv", index=False)
+            m = int(np.bincount(y).min())
+            (d / "meta.yaml").write_text(yaml.safe_dump({
+                "dataset_id": name, "source": "pmlb", "n": 60, "p": p, "minority_n": m,
+                "minority_fraction": m / 60, "n_components_max": p, "group_col": None,
+                "family": "real_tabular",
+                "sha256": hashlib.sha256((d / f"{name}.csv").read_bytes()).hexdigest(),
+                "class_counts": {0: int((y == 0).sum()), 1: int((y == 1).sum())}}))
+        subprocess.run([sys.executable, str(ROOT / "benchmark" / "make_splits.py"),
+                        "--datasets", str(root / "datasets"), "--out", str(root / "splits")],
+                       check=True, capture_output=True)
+
+        def generate(*extra):
+            return subprocess.run(
+                [sys.executable, str(GEN), "--split-mode", "manifest", "--datasets-root",
+                 str(root / "datasets"), "--split-dir", str(root / "splits"), "--runs-dir",
+                 str(root / "runs"), "--datasets", "pmlb__w30,pmlb__w18,pmlb__w8",
+                 "--splits", "1", "--n-trials", "3", "--models", "pqk,qpl,catboost,tabpfn",
+                 "--embedding-cache", "", "--wall", "1:00", *extra],
+                capture_output=True, text=True)
+
+        out = generate("--run-id", "d24", "--n-components", "24", "--embed-above", "23",
+                       "--min-features", "14", "--quantum-space", "wide", "--measurement",
+                       "rdm2_nn", "--projection-backend", "aer_mps")
+        assert out.returncode == 0, out.stderr
+        return root, out, generate
+
+    def test_bands(self, run):
+        root, out, _ = run
+        assert "skipping pmlb__w8: 8 features, below --min-features 14" in out.stdout
+        jobs = {p.name: p for p in (root / "runs" / "d24").glob("*/*.yaml")}
+        from omegaconf import OmegaConf
+        w30 = OmegaConf.load(jobs["pmlb__w30_pca_i01_pqk.yaml"])
+        assert w30.n_components == 24 and list(w30.embeddings) == ["pca"]
+        assert w30.projection_backend == "aer_mps" and w30.backend == "statevector_simulator"
+        w18 = OmegaConf.load(jobs["pmlb__w18_none_i01_qpl.yaml"])
+        assert list(w18.embeddings) == ["none"]
+        # rdm2_nn at 18 qubits is 3*18 + 9*17 = 207 columns: TabPFN stays.
+        assert list(w18.qpl_args.classical_models) == ["catboost", "tabpfn"]
+        cls = OmegaConf.load(jobs["pmlb__w30_pca_i01_classical.yaml"])
+        assert list(cls.classical_model) == ["catboost", "tabpfn"] and not cls.quantum_model
+
+    def test_an_embedding_wider_than_the_narrowest_embedded_dataset_is_refused(self, run):
+        _, _, generate = run
+        out = generate("--run-id", "bad", "--n-components", "24", "--embed-above", "13")
+        assert out.returncode != 0 and "--embed-above must be at least 23" in out.stderr
+
+    def test_n_components_is_refused_outside_manifest_mode(self, tmp_path):
+        import subprocess
+        import sys
+        out = subprocess.run([sys.executable, str(GEN), "--n-components", "24",
+                              "--config-dir", str(tmp_path)], capture_output=True, text=True)
+        assert out.returncode != 0 and "only apply with --split-mode manifest" in out.stderr
