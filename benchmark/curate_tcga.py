@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Curate the TCGA RNA-seq cohorts into the corpus layout, one dataset per cancer.
+"""Curate the TCGA RNA-seq (or DNA-methylation) cohorts into the corpus layout.
 
     python benchmark/curate_tcga.py --source-root /dccstor/cgq4hls/Q/TCGA_data/processed \\
         --out-root $BENCH/data/datasets_tcga
+
+    python benchmark/curate_tcga.py --assay methylation --source-root <METH_DIR> \\
+        --labels /dccstor/cgq4hls/Q/TCGA_data/processed/splits/split_assignments.csv \\
+        --out-root $BENCH/data/datasets_tcgameth --on-duplicate-patient average
+
+``--assay methylation`` is described at the end of this docstring; without it the script
+behaves exactly as before, byte for byte.
 
 Writes ``<out-root>/tcga__<CANCER>/tcga__<CANCER>.csv`` plus a ``meta.yaml`` per cancer,
 in exactly the shape ``benchmark/make_splits.py`` and
@@ -48,6 +55,36 @@ shipped splits also carry no validation rows, which manifest mode needs for tuni
 
 Running ``make_splits.py`` over these CSVs instead gives the same 3x5 protocol as the
 existing 171-dataset corpus, which is the precondition for collating the two together.
+
+DNA methylation (``--assay methylation``)
+-----------------------------------------
+The same curation, for probe-level beta matrices (Illumina 450k/EPIC: ``cg...`` probes).
+What differs, and why:
+
+* **Input.** One matrix per cancer under ``<source-root>/matrices/``, named
+  ``<anything>_<CANCER>.<ext>`` with ext ``parquet``, ``csv``, ``tsv`` or ``txt``,
+  optionally gzipped. Either orientation; it is detected from the ids (``cg``/``ch.``
+  probes on one axis, ``TCGA-`` barcodes on the other) and refused if neither fits.
+* **Labels come from the RNA label table**, ``--labels``, joined on the PATIENT
+  (``patient_barcode``, the first 12 characters of a barcode). PFI is a patient-level
+  outcome, and a methylation aliquot barcode (``TCGA-XX-XXXX-01A-11D-A10A-05``) is not
+  the RNA sample barcode the table is keyed on. Joining on the patient gives every
+  methylation cohort exactly the RNA corpus's outcome definition.
+* **Missing values.** Beta matrices have them; QProfiler does not impute. Probes missing
+  in more than ``--max-missing`` of a cohort's samples (default 0: any) are dropped, and
+  the count is recorded. This looks at missingness only, never at a label or a value, so
+  it selects nothing a fold could have learned from. A probe that survives with a gap
+  (only possible with ``--max-missing`` > 0) is refused rather than filled.
+* **Rounded to 4 decimals** (``--decimals``): a beta value is a fraction in [0, 1]
+  measured far more coarsely than that, and the full-precision CSV of ~400k probes is
+  several times larger for nothing.
+* **Its own ids and family**: ``tcgameth__<CANCER>``, ``family: tcga_meth``, and
+  ``inventory_tcgameth.csv`` -- never ``tcga__``, which would collide with the RNA
+  cohorts of the same cancers. ``meta_regression`` puts it in the SAME cluster as the RNA
+  corpus: same patients, same labels, so not independent evidence about each other.
+* No probe filtering beyond missingness (cross-reactive, SNP or sex-chromosome probes):
+  that needs a platform annotation this script does not carry, and the pipeline's
+  in-fold ``--n-features`` selection already narrows ~400k probes per training fold.
 """
 
 from __future__ import annotations
@@ -63,6 +100,20 @@ import yaml
 
 #: ``rna_log2tpm_protein_coding_rescaled_<CANCER>.parquet`` -> ``<CANCER>``.
 MATRIX_PATTERN = re.compile(r"_([A-Z0-9]+)\.parquet$")
+#: The methylation matrices: any of the formats read_methylation reads.
+METH_PATTERN = re.compile(r"_([A-Z0-9]+)\.(?:parquet|csv|tsv|txt)(?:\.gz)?$")
+#: Illumina probe ids: CpG ('cg'), non-CpG ('ch.'); 'rs' SNP probes are genotype, not
+#: methylation, and do not count as probes here.
+PROBE_ID = re.compile(r"^(?:cg\d|ch\.)")
+
+#: Per-assay names. 'rna' is the shipped corpus and must not change.
+ASSAYS = {
+    "rna": {"prefix": "tcga", "family": "tcga_rna", "inventory": "inventory_tcga.csv",
+            "splits": "tcga1", "pattern": MATRIX_PATTERN},
+    "methylation": {"prefix": "tcgameth", "family": "tcga_meth",
+                    "inventory": "inventory_tcgameth.csv", "splits": "tcgameth1",
+                    "pattern": METH_PATTERN},
+}
 
 #: The label columns the split table carries. PFI is the default: it is complete, while
 #: OS_label is missing for 5-45 samples per cohort and leaves PRAD with 2 positives.
@@ -108,6 +159,41 @@ def read_matrix(path: Path) -> pd.DataFrame:
             f"matrix with the roles of rows and columns swapped."
         )
     return frame.T
+
+
+def read_methylation(path: Path) -> pd.DataFrame:
+    """One cancer's beta matrix as samples x probes, from parquet, csv or tsv (gz or not).
+
+    Either orientation is accepted and detected from the ids -- downloads differ (GDC and
+    Xena both ship probes x samples, other tools the reverse) -- and anything that is not
+    clearly probes on one axis and TCGA barcodes on the other is refused, for the reason
+    :func:`read_matrix` gives.
+    """
+    name = path.name.lower()
+    if name.endswith(".parquet"):
+        frame = pd.read_parquet(path)
+    else:
+        sep = "," if ".csv" in name else "\t"
+        frame = pd.read_csv(path, sep=sep, index_col=0)
+
+    def share(labels, test):
+        labels = pd.Index(labels).astype(str)
+        return test(labels).mean() if len(labels) else 0.0
+
+    probes = lambda s: s.str.match(PROBE_ID)  # noqa: E731
+    tcga = lambda s: s.str.startswith("TCGA-")  # noqa: E731
+    if share(frame.index, probes) > 0.9 and share(frame.columns, tcga) > 0.9:
+        frame = frame.T
+    elif not (share(frame.columns, probes) > 0.9 and share(frame.index, tcga) > 0.9):
+        raise ValueError(
+            f"{path.name}: expected cg/ch. probe ids on one axis and TCGA- barcodes on "
+            f"the other; got index {list(frame.index[:2])} and columns "
+            f"{list(frame.columns[:2])}")
+    frame.index = frame.index.astype(str)
+    if frame.index.duplicated().any():
+        raise ValueError(f"{path.name}: {int(frame.index.duplicated().sum())} duplicated "
+                         f"sample barcode(s), e.g. {list(frame.index[frame.index.duplicated()][:3])}")
+    return frame.apply(pd.to_numeric, errors="coerce")
 
 
 def sample_type(barcode: str) -> str | None:
@@ -326,7 +412,8 @@ def dominant_type(types, dataset_id=""):
 
 
 def curate_one(matrix_path: Path, labels: pd.DataFrame, label_col: str,
-               policy: str = "fail") -> tuple[pd.DataFrame, dict]:
+               policy: str = "fail", assay: str = "rna", max_missing: float = 0.0,
+               decimals: int | None = None) -> tuple[pd.DataFrame, dict]:
     """``(curated, meta)`` for one cancer: features first, label last.
 
     Args:
@@ -338,17 +425,31 @@ def curate_one(matrix_path: Path, labels: pd.DataFrame, label_col: str,
         ValueError: on a non-binary label, a cohort left with one class, or an
             orientation the matrix check rejects.
     """
-    cancer = MATRIX_PATTERN.search(matrix_path.name).group(1)
-    dataset_id = f"tcga__{cancer}"
-    expression = read_matrix(matrix_path)
+    spec = ASSAYS[assay]
+    cancer = spec["pattern"].search(matrix_path.name).group(1)
+    dataset_id = f"{spec['prefix']}__{cancer}"
+    expression = (read_matrix(matrix_path) if assay == "rna"
+                  else read_methylation(matrix_path))
     n_genes = expression.shape[1]
 
     mine = labels[labels["cancer_type"] == cancer]
-    labelled = mine.set_index("sample_barcode")[label_col]
+    if assay == "rna":
+        labelled = mine.set_index("sample_barcode")[label_col]
+    else:
+        # PFI is per patient, and these barcodes are not the RNA table's: join on the
+        # patient (first 12 characters), one label per patient (checked in main).
+        per_patient = mine.drop_duplicates("patient_barcode").set_index(
+            "patient_barcode")[label_col]
+        barcodes = pd.Series(expression.index, index=expression.index)
+        labelled = barcodes.str[:12].map(per_patient).dropna()
 
     in_both = expression.index.intersection(labelled.index)
     expr_only = sorted(set(expression.index) - set(labelled.index))
-    label_only = sorted(set(labelled.index) - set(expression.index))
+    if assay == "rna":
+        label_only = sorted(set(labelled.index) - set(expression.index))
+    else:
+        label_only = sorted(set(per_patient.index)
+                            - set(pd.Index(expression.index).str[:12]))
 
     y = labelled.loc[in_both]
     # NaN labels are dropped here rather than imputed: a missing outcome is not a class,
@@ -383,8 +484,27 @@ def curate_one(matrix_path: Path, labels: pd.DataFrame, label_col: str,
     # Indexed by X's CURRENT rows, not by `keep`: the dominant-type filter above may
     # have removed some, and a patients Series longer than X would both mis-align the
     # groupby and leave the reported patient count describing rows that are gone.
-    patients = mine.set_index("sample_barcode").loc[X.index, "patient_barcode"]
+    if assay == "rna":
+        patients = mine.set_index("sample_barcode").loc[X.index, "patient_barcode"]
+    else:
+        patients = pd.Series(pd.Index(X.index).str[:12], index=X.index)
     X, y, dup_report = collapse_patients(X, y, patients, policy)
+
+    # Methylation only: probes missing in too many samples go, then nothing may be
+    # missing. Missingness, not values or labels, decides -- see the module docstring.
+    dropped_missing = 0
+    if assay != "rna":
+        missing = X.isna().mean()
+        sparse = missing[missing > max_missing].index
+        dropped_missing = len(sparse)
+        X = X.drop(columns=sparse)
+        if X.isna().any().any():
+            raise ValueError(
+                f"{dataset_id}: {int(X.isna().sum().sum())} missing value(s) remain in "
+                f"probes kept by --max-missing {max_missing}; QProfiler does not impute, "
+                f"and filling them here would use the test rows. Lower --max-missing.")
+        if decimals is not None:
+            X = X.round(decimals)
 
     # Genes that are constant across the cohort carry no information and would occupy a
     # qubit or a PCA component for nothing. Dropped AFTER collapsing, because averaging
@@ -400,7 +520,7 @@ def curate_one(matrix_path: Path, labels: pd.DataFrame, label_col: str,
     minority_n = int(counts.min())
     meta = {
         "dataset_id": dataset_id,
-        "source": "tcga",
+        "source": spec["prefix"],
         "cancer_type": cancer,
         "original_file": str(matrix_path),
         "original_shape": [int(expression.shape[0]), int(n_genes)],
@@ -429,12 +549,16 @@ def curate_one(matrix_path: Path, labels: pd.DataFrame, label_col: str,
         "samples_dropped_by_type": int(dup_report["samples_dropped_by_type"]),
         "patients_dropped_no_usable_type": int(
             dup_report["patients_dropped_no_usable_type"]),
-        "family": FAMILY,
+        "family": spec["family"] if assay != "rna" else FAMILY,
         "dropped_constant_columns": len(constant),
         "samples_without_expression": len(label_only),
         "samples_without_label": len(expr_only),
         "samples_with_missing_label": missing_label,
     }
+    if assay != "rna":
+        meta.update({"assay": assay, "label_join": "patient_barcode",
+                     "dropped_missing_probes": int(dropped_missing),
+                     "max_missing": max_missing, "decimals": decimals})
     # collapse_patients guarantees this; asserted because it is the property every
     # split downstream depends on and it costs nothing to check.
     assert meta["n"] == meta["distinct_patients"], (dataset_id, meta["n"],
@@ -450,6 +574,20 @@ def main(argv: list[str] | None = None) -> int:
                         help="a NEW directory, e.g. $BENCH/data/datasets_tcga -- keep it "
                              "separate from the existing corpus so the two can be "
                              "curated, split and run independently")
+    parser.add_argument("--assay", choices=tuple(ASSAYS), default="rna",
+                        help="rna (default, the shipped corpus) or methylation: probe "
+                             "beta matrices, labels joined per patient from --labels, "
+                             "ids tcgameth__<CANCER>")
+    parser.add_argument("--labels", type=Path, default=None,
+                        help="the label table (default <source-root>/splits/"
+                             "split_assignments.csv). For methylation, point it at the "
+                             "RNA corpus's table so both use the same outcome")
+    parser.add_argument("--max-missing", type=float, default=0.0,
+                        help="methylation: drop probes missing in more than this fraction "
+                             "of a cohort's samples (default 0: any missing)")
+    parser.add_argument("--decimals", type=int, default=4,
+                        help="methylation: round beta values to this many decimals "
+                             "(default 4)")
     parser.add_argument("--label", choices=LABEL_COLUMNS, default="PFI_label")
     parser.add_argument("--on-duplicate-patient", choices=DUPLICATE_POLICIES,
                         default="fail",
@@ -468,7 +606,9 @@ def main(argv: list[str] | None = None) -> int:
     if out_root == source_root or source_root in out_root.parents:
         raise SystemExit(f"refusing to write inside the source tree: {out_root}")
 
-    split_table = source_root / "splits" / "split_assignments.csv"
+    spec = ASSAYS[args.assay]
+    split_table = (args.labels.resolve() if args.labels
+                   else source_root / "splits" / "split_assignments.csv")
     if not split_table.is_file():
         raise SystemExit(f"no label table at {split_table}")
     assignments = pd.read_csv(split_table)
@@ -486,21 +626,39 @@ def main(argv: list[str] | None = None) -> int:
         bad = list(disagreeing[disagreeing > 1].index[:5])
         raise SystemExit(f"{split_table}: {args.label} differs between split rows of the "
                          f"same sample, e.g. {bad}")
+    if args.assay != "rna":
+        # Joined per patient, so a patient's samples must agree too.
+        per_patient = (assignments.dropna(subset=[args.label])
+                       .groupby(["cancer_type", "patient_barcode"])[args.label].nunique())
+        if (per_patient > 1).any():
+            bad = list(per_patient[per_patient > 1].index[:5])
+            raise SystemExit(f"{split_table}: {args.label} differs between samples of one "
+                             f"patient, e.g. {bad}; it cannot be joined per patient")
 
-    matrices = sorted((source_root / "matrices").glob("*.parquet"))
+    if args.assay == "rna":
+        matrices = sorted((source_root / "matrices").glob("*.parquet"))
+    else:
+        matrices = sorted(p for p in (source_root / "matrices").iterdir()
+                          if p.is_file() and METH_PATTERN.search(p.name))
     if not matrices:
-        raise SystemExit(f"no *.parquet under {source_root / 'matrices'}")
+        raise SystemExit(f"no matrices under {source_root / 'matrices'} "
+                         + ("(*.parquet)" if args.assay == "rna" else
+                            "(<anything>_<CANCER>.parquet|csv|tsv|txt[.gz])"))
     out_root.mkdir(parents=True, exist_ok=True)
 
     rows, skipped, failures = [], [], []
     for path in matrices:
-        match = MATRIX_PATTERN.search(path.name)
+        match = spec["pattern"].search(path.name)
         if not match:
             failures.append((path.name, "file name does not end _<CANCER>.parquet"))
             continue
         try:
-            curated, meta = curate_one(path, per_sample, args.label,
-                                       args.on_duplicate_patient)
+            curated, meta = (
+                curate_one(path, per_sample, args.label, args.on_duplicate_patient)
+                if args.assay == "rna" else
+                curate_one(path, assignments, args.label, args.on_duplicate_patient,
+                           assay=args.assay, max_missing=args.max_missing,
+                           decimals=args.decimals))
         except Exception as error:  # noqa: BLE001 - report every cohort, fail at the end
             failures.append((path.name, str(error)))
             print(f"  FAIL     {path.name}: {error}")
@@ -537,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if rows:
         inventory = pd.DataFrame(rows)
-        inventory.to_csv(out_root.parent / "inventory_tcga.csv", index=False)
+        inventory.to_csv(out_root.parent / spec["inventory"], index=False)
         print(f"\ncurated {len(rows)} cohort(s) to {out_root}")
         print(f"  label           : {args.label}")
         print(f"  features        : {inventory.p.min()}-{inventory.p.max()} genes "
@@ -569,16 +727,17 @@ def main(argv: list[str] | None = None) -> int:
               f"labelled but not in a matrix, "
               f"{int(inventory.samples_with_missing_label.sum())} with a missing label, "
               f"{int(inventory.samples_without_label.sum())} measured but unlabelled")
-        print(f"  inventory       : {out_root.parent / 'inventory_tcga.csv'}")
+        print(f"  inventory       : {out_root.parent / spec['inventory']}")
         print(f"\n!! These {len(rows)} cohorts share one assay platform and are NOT "
               f"independent datasets.\n"
-              f"!! Every meta.yaml carries family: {FAMILY!r}; group them into one "
+              f"!! Every meta.yaml carries family: "
+              f"{spec['family'] if args.assay != 'rna' else FAMILY!r}; group them into one "
               f"cluster before any\n"
               f"!! corpus-level test, or G is inflated by {len(rows) - 1} and every "
               f"cluster-robust interval\n"
               f"!! narrows spuriously.")
         print(f"\nnext: python benchmark/make_splits.py --datasets {out_root} "
-              f"--out <BENCH>/data/splits/tcga1")
+              f"--out <BENCH>/data/splits/{spec['splits']}")
     if skipped:
         print(f"\nskipped {len(skipped)} cohort(s) for too small a minority class: "
               f"{skipped}")
