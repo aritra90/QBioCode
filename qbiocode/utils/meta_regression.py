@@ -655,12 +655,14 @@ GENERATED_SOURCES = ("shapes", "quantum")
 #: that the cancers are different diseases. So it is overridable per analysis: pass a
 #: ``mapping`` naming each cohort its own cluster and report both. The notebook does that
 #: as a sensitivity check rather than leaving the choice invisible.
+#: ``tcgameth`` (DNA methylation, ``curate_tcga.py --assay methylation``) is a corpus of
+#: its own -- one platform, one label definition -- so one cluster of its own, by the
+#: same argument, separate from the RNA corpus's.
 SINGLE_CLUSTER_SOURCES = ("tcga", "tcgameth")
-#: Sources whose cluster is ANOTHER source's. ``tcgameth`` (DNA methylation of the same
-#: TCGA cohorts, curated by ``curate_tcga.py --assay methylation``) measures the same
-#: patients against the same PFI labels as ``tcga``: the two corpora are paired views of
-#: one sample, not independent evidence, so they share the one cluster.
-CLUSTER_ALIASES = {"tcgameth": "tcga"}
+#: Sources whose cluster is ANOTHER source's. Empty: a source listed here would be
+#: pooled with that one. Kept so a joint RNA + methylation analysis can opt in, e.g.
+#: ``{"tcgameth": "tcga"}``, if it treats the overlapping patients as one sample.
+CLUSTER_ALIASES = {}
 #: Family of such an id: everything before the first ``_k<digit>`` or ``_d<digit>``. Matched
 #: non-greedily so ``simple_linear_d8_n400_s0``, which has no ``k``, keeps both words.
 _GENERATED_ID = re.compile(r"^(?P<family>.*?)_(?:k\d|d\d)")

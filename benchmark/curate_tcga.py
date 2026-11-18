@@ -5,7 +5,8 @@
         --out-root $BENCH/data/datasets_tcga
 
     python benchmark/curate_tcga.py --assay methylation --source-root <METH_DIR> \\
-        --labels /dccstor/cgq4hls/Q/TCGA_data/processed/splits/split_assignments.csv \\
+        --labels TCGA-CDR.csv --labels-patient-col bcr_patient_barcode \\
+        --labels-cancer-col type --label PFI \\
         --out-root $BENCH/data/datasets_tcgameth --on-duplicate-patient average
 
 ``--assay methylation`` is described at the end of this docstring; without it the script
@@ -65,11 +66,15 @@ What differs, and why:
   ``<anything>_<CANCER>.<ext>`` with ext ``parquet``, ``csv``, ``tsv`` or ``txt``,
   optionally gzipped. Either orientation; it is detected from the ids (``cg``/``ch.``
   probes on one axis, ``TCGA-`` barcodes on the other) and refused if neither fits.
-* **Labels come from the RNA label table**, ``--labels``, joined on the PATIENT
-  (``patient_barcode``, the first 12 characters of a barcode). PFI is a patient-level
-  outcome, and a methylation aliquot barcode (``TCGA-XX-XXXX-01A-11D-A10A-05``) is not
-  the RNA sample barcode the table is keyed on. Joining on the patient gives every
-  methylation cohort exactly the RNA corpus's outcome definition.
+* **Labels come from a patient-level table** (``--labels``, required), joined on the
+  PATIENT: the first 12 characters of a barcode. PFI is a patient-level outcome, and a
+  methylation aliquot barcode (``TCGA-XX-XXXX-01A-11D-A10A-05``) is not an RNA sample
+  barcode. The corpus is its OWN: a patient needs a methylation sample and a label, not
+  an RNA sample. Use the TCGA-CDR clinical table that PFI is defined in (columns
+  ``bcr_patient_barcode``, ``type``, ``PFI``) to keep every labelled methylation
+  patient; the RNA corpus's ``split_assignments.csv`` also works, but restricts the
+  cohorts to patients who also have RNA-seq. ``--labels-patient-col``,
+  ``--labels-cancer-col`` and ``--label`` name the columns; csv, tsv or xlsx.
 * **Missing values.** Beta matrices have them; QProfiler does not impute. Probes missing
   in more than ``--max-missing`` of a cohort's samples (default 0: any) are dropped, and
   the count is recorded. This looks at missingness only, never at a label or a value, so
@@ -78,10 +83,10 @@ What differs, and why:
 * **Rounded to 4 decimals** (``--decimals``): a beta value is a fraction in [0, 1]
   measured far more coarsely than that, and the full-precision CSV of ~400k probes is
   several times larger for nothing.
-* **Its own ids and family**: ``tcgameth__<CANCER>``, ``family: tcga_meth``, and
+* **Its own ids, family and cluster**: ``tcgameth__<CANCER>``, ``family: tcga_meth``,
   ``inventory_tcgameth.csv`` -- never ``tcga__``, which would collide with the RNA
-  cohorts of the same cancers. ``meta_regression`` puts it in the SAME cluster as the RNA
-  corpus: same patients, same labels, so not independent evidence about each other.
+  cohorts of the same cancers. ``meta_regression`` makes its cohorts ONE cluster of
+  their own (one platform, one label definition), separate from the RNA cluster.
 * No probe filtering beyond missingness (cross-reactive, SNP or sex-chromosome probes):
   that needs a platform annotation this script does not carry, and the pipeline's
   in-fold ``--n-features`` selection already narrows ~400k probes per training fold.
@@ -159,6 +164,36 @@ def read_matrix(path: Path) -> pd.DataFrame:
             f"matrix with the roles of rows and columns swapped."
         )
     return frame.T
+
+
+def read_patient_labels(path: Path, cancer_col: str, patient_col: str,
+                        label: str) -> pd.DataFrame:
+    """A patient-level label table, as ``cancer_type, patient_barcode, <label>``.
+
+    csv, tsv/txt or xlsx (first sheet). Patients with no label are kept here and dropped
+    by :func:`curate_one`, which counts them. A patient listed twice must carry one label;
+    a table that disagrees with itself is refused rather than resolved.
+    """
+    name = path.name.lower()
+    if name.endswith((".xlsx", ".xls")):
+        table = pd.read_excel(path)
+    else:
+        table = pd.read_csv(path, sep="," if ".csv" in name else "\t")
+    missing = [c for c in (cancer_col, patient_col, label) if c not in table.columns]
+    if missing:
+        raise SystemExit(f"{path}: no column(s) {missing} (has {list(table.columns)[:15]}"
+                         f"...); name them with --labels-cancer-col, --labels-patient-col "
+                         f"and --label")
+    out = pd.DataFrame({"cancer_type": table[cancer_col].astype(str).str.strip(),
+                        "patient_barcode": table[patient_col].astype(str).str.strip().str[:12],
+                        label: pd.to_numeric(table[label], errors="coerce")})
+    per_patient = (out.dropna(subset=[label])
+                   .groupby(["cancer_type", "patient_barcode"])[label].nunique())
+    if (per_patient > 1).any():
+        bad = list(per_patient[per_patient > 1].index[:5])
+        raise SystemExit(f"{path}: {label} differs between rows of one patient, e.g. "
+                         f"{bad}; it cannot be joined per patient")
+    return out
 
 
 def read_methylation(path: Path) -> pd.DataFrame:
@@ -438,8 +473,8 @@ def curate_one(matrix_path: Path, labels: pd.DataFrame, label_col: str,
     else:
         # PFI is per patient, and these barcodes are not the RNA table's: join on the
         # patient (first 12 characters), one label per patient (checked in main).
-        per_patient = mine.drop_duplicates("patient_barcode").set_index(
-            "patient_barcode")[label_col]
+        per_patient = (mine.dropna(subset=[label_col]).drop_duplicates("patient_barcode")
+                       .set_index("patient_barcode")[label_col])
         barcodes = pd.Series(expression.index, index=expression.index)
         labelled = barcodes.str[:12].map(per_patient).dropna()
 
@@ -579,16 +614,24 @@ def main(argv: list[str] | None = None) -> int:
                              "beta matrices, labels joined per patient from --labels, "
                              "ids tcgameth__<CANCER>")
     parser.add_argument("--labels", type=Path, default=None,
-                        help="the label table (default <source-root>/splits/"
-                             "split_assignments.csv). For methylation, point it at the "
-                             "RNA corpus's table so both use the same outcome")
+                        help="rna: the split table (default <source-root>/splits/"
+                             "split_assignments.csv). methylation (required): a "
+                             "patient-level label table, e.g. TCGA-CDR")
+    parser.add_argument("--labels-patient-col", default="patient_barcode",
+                        help="methylation: the patient barcode column of --labels "
+                             "(TCGA-CDR: bcr_patient_barcode)")
+    parser.add_argument("--labels-cancer-col", default="cancer_type",
+                        help="methylation: the cancer code column of --labels "
+                             "(TCGA-CDR: type)")
     parser.add_argument("--max-missing", type=float, default=0.0,
                         help="methylation: drop probes missing in more than this fraction "
                              "of a cohort's samples (default 0: any missing)")
     parser.add_argument("--decimals", type=int, default=4,
                         help="methylation: round beta values to this many decimals "
                              "(default 4)")
-    parser.add_argument("--label", choices=LABEL_COLUMNS, default="PFI_label")
+    parser.add_argument("--label", default="PFI_label",
+                        help=f"the label column: one of {LABEL_COLUMNS} for rna; any binary "
+                             f"column of --labels for methylation (TCGA-CDR: PFI)")
     parser.add_argument("--on-duplicate-patient", choices=DUPLICATE_POLICIES,
                         default="fail",
                         help="what to do when one patient contributes several samples. "
@@ -607,33 +650,35 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"refusing to write inside the source tree: {out_root}")
 
     spec = ASSAYS[args.assay]
+    if args.assay == "rna" and args.label not in LABEL_COLUMNS:
+        parser.error(f"--label must be one of {LABEL_COLUMNS} for rna, got {args.label!r}")
+    if args.assay != "rna" and args.labels is None:
+        parser.error("--assay methylation needs --labels: a patient-level label table "
+                     "(e.g. TCGA-CDR); the corpus is its own, not tied to the RNA patients")
     split_table = (args.labels.resolve() if args.labels
                    else source_root / "splits" / "split_assignments.csv")
     if not split_table.is_file():
         raise SystemExit(f"no label table at {split_table}")
-    assignments = pd.read_csv(split_table)
-    for column in ("cancer_type", "sample_barcode", "patient_barcode", args.label):
-        if column not in assignments.columns:
-            raise SystemExit(f"{split_table}: no {column!r} column "
-                             f"(has {list(assignments.columns)})")
-    # The table has one row per (cancer, split, sample) -- 10 splits means 10 identical
-    # label rows per sample. One row per sample is what the join needs; taking the first
-    # is safe only if they agree, which is checked rather than assumed.
-    per_sample = assignments.drop_duplicates(subset=["cancer_type", "sample_barcode"])
-    disagreeing = (assignments.groupby(["cancer_type", "sample_barcode"])[args.label]
-                   .nunique(dropna=False))
-    if (disagreeing > 1).any():
-        bad = list(disagreeing[disagreeing > 1].index[:5])
-        raise SystemExit(f"{split_table}: {args.label} differs between split rows of the "
-                         f"same sample, e.g. {bad}")
     if args.assay != "rna":
-        # Joined per patient, so a patient's samples must agree too.
-        per_patient = (assignments.dropna(subset=[args.label])
-                       .groupby(["cancer_type", "patient_barcode"])[args.label].nunique())
-        if (per_patient > 1).any():
-            bad = list(per_patient[per_patient > 1].index[:5])
-            raise SystemExit(f"{split_table}: {args.label} differs between samples of one "
-                             f"patient, e.g. {bad}; it cannot be joined per patient")
+        assignments = read_patient_labels(split_table, args.labels_cancer_col,
+                                          args.labels_patient_col, args.label)
+    else:
+        assignments = pd.read_csv(split_table)
+        for column in ("cancer_type", "sample_barcode", "patient_barcode", args.label):
+            if column not in assignments.columns:
+                raise SystemExit(f"{split_table}: no {column!r} column "
+                                 f"(has {list(assignments.columns)})")
+        # The table has one row per (cancer, split, sample) -- 10 splits means 10
+        # identical label rows per sample. One row per sample is what the join needs;
+        # taking the first is safe only if they agree, which is checked rather than
+        # assumed.
+        per_sample = assignments.drop_duplicates(subset=["cancer_type", "sample_barcode"])
+        disagreeing = (assignments.groupby(["cancer_type", "sample_barcode"])[args.label]
+                       .nunique(dropna=False))
+        if (disagreeing > 1).any():
+            bad = list(disagreeing[disagreeing > 1].index[:5])
+            raise SystemExit(f"{split_table}: {args.label} differs between split rows of "
+                             f"the same sample, e.g. {bad}")
 
     if args.assay == "rna":
         matrices = sorted((source_root / "matrices").glob("*.parquet"))
