@@ -38,6 +38,9 @@ Campaigns (--campaign):
         14-23-feature datasets run unembedded where the baseline embedded them -- so it is
         paired on the SPLIT, (Dataset, iteration): same manifest, data and test rows. The
         classical rows carry no measurement and are labelled ``<model>@d24``.
+  d48   full1-d48-* / tcga1-d48-*: the same at --n-components 48, for the d24 candidates.
+        Datasets narrower than 48 (pc3, backache) run unembedded at full width. Paired and
+        labelled as d24 (``<model>@d48``).
 """
 import argparse
 import os
@@ -53,7 +56,7 @@ def campaign_runs(campaign):
                                      ("rdm2", "rdm2"))}
 
 
-CAMPAIGNS = ("qt", "d24")
+CAMPAIGNS = ("qt", "d24", "d48")
 RUNS = campaign_runs("qt")
 QUANTUM_PREFIXES = ("pqk", "qpl")
 CELL = ["Dataset", "embeddings", "iteration"]
