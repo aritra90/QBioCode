@@ -461,3 +461,40 @@ def validation_pick(df: pd.DataFrame, models, value: str = "balanced_accuracy"):
                      for col in (VALIDATION_COL, TIEBREAK_COL)}, axis=1).dropna()
     both = test.index.intersection(val.index)
     return validation_envelope(test.loc[both], val.loc[both], list(models))
+
+
+# ---------------------------------------------------------------------------
+# The Region A width campaign (full1-d24-* / tcga1-d24-*): 24 qubits on aer_mps
+# ---------------------------------------------------------------------------
+
+def split_pair(new: pd.Series, old: pd.Series) -> pd.DataFrame:
+    """``[(Dataset, iteration)] x {new, old}``: two runs' scores paired on the SPLIT.
+
+    The d24 run embeds a dataset differently from the 8-qubit one, so a cell-for-cell
+    pairing does not exist for every dataset. A 14-23-feature dataset ran unembedded at
+    24 qubits (``none``) but on ``pca``/``umap`` at 8; its new split score is compared
+    with the mean of the old split's embeddings, and only splits where the old run has
+    all of them are kept. A dataset embedded both times is paired cell by cell first
+    and then averaged per split over the embeddings BOTH sides have, so a split the new
+    run finished on pca but not umap is not compared against pca+umap.
+    """
+    parts = []
+    for ds in new.index.get_level_values(0).unique():
+        n = new[new.index.get_level_values(0) == ds]
+        o = old[old.index.get_level_values(0) == ds]
+        if o.empty:
+            continue
+        new_embs = set(n.index.get_level_values(1))
+        old_embs = set(o.index.get_level_values(1))
+        if new_embs == {"none"} and "none" not in old_embs:
+            og = o.groupby(level=["Dataset", "iteration"]).agg(["mean", "size"])
+            og = og.loc[og["size"] == len(old_embs), "mean"]
+            ng = n.groupby(level=["Dataset", "iteration"]).mean()
+        else:
+            both = n.index.intersection(o.index)
+            ng = n.loc[both].groupby(level=["Dataset", "iteration"]).mean()
+            og = o.loc[both].groupby(level=["Dataset", "iteration"]).mean()
+        parts.append(pd.concat({"new": ng, "old": og}, axis=1).dropna())
+    if not parts:
+        return pd.DataFrame(columns=["new", "old"])
+    return pd.concat(parts)
