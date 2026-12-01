@@ -398,7 +398,7 @@ submit_slice() {   # $1 = first task, $2 = last task, $3 = wall ('' for no limit
   export QBC_TASK_OFFSET=$offset
   if [ "$SCHED" = "slurm" ]; then
     args=(--job-name "$JOB_NAME" --array "1-${count}%${THROTTLE}"
-          --cpus-per-task "$SLOTS" --mem "${MEM}G" --export ALL
+          --ntasks 1 --cpus-per-task "$SLOTS" --mem "${MEM}G" --export ALL
           --output "$LOGDIR/${JOB_NAME}_%A_%a.out"
           --error  "$LOGDIR/${JOB_NAME}_%A_%a.err")
     # Slurm wants D-HH:MM or HH:MM:SS, so H:MM becomes H:MM:00. Omitted entirely when no

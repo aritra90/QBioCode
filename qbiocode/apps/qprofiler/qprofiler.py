@@ -1366,14 +1366,21 @@ def main(args):
         # before _only_models narrows it for a resumed pass.
         model_labels = {name: _model_labels(name, args) for name in args['model']}
 
-        # call and run evaluation functions
-        df_dataset = pd.DataFrame(X)
-        raw_data_eval = evaluate(df_dataset, y_encoded, file)
-        appended_raw_data_eval.append(raw_data_eval)
+        # LOCAL PATCH (tcgameth1, 2026-11-23): QBC_SKIP_RAW_EVAL=1 skips the raw-data
+        # evaluation. At p ~ 350K it builds several p x p matrices (TBs), so it is computed
+        # separately on a large-memory host (work/raw_eval_ts02.py) with the same call.
+        # Unset, behaviour is unchanged.
+        if os.environ.get("QBC_SKIP_RAW_EVAL") == "1":
+            log.info("QBC_SKIP_RAW_EVAL=1: raw-data evaluation skipped; RawDataEvaluation.csv not written")
+        else:
+            # call and run evaluation functions
+            df_dataset = pd.DataFrame(X)
+            raw_data_eval = evaluate(df_dataset, y_encoded, file)
+            appended_raw_data_eval.append(raw_data_eval)
 
-        # create csv file storing the evaluation of the raw, unembedded data
-        all_raw_data_evaluation = pd.concat(appended_raw_data_eval)
-        all_raw_data_evaluation.to_csv('RawDataEvaluation.csv', index=False)
+            # create csv file storing the evaluation of the raw, unembedded data
+            all_raw_data_evaluation = pd.concat(appended_raw_data_eval)
+            all_raw_data_evaluation.to_csv('RawDataEvaluation.csv', index=False)
         
         # log info
         log.info(f"Started processing data set {file}")

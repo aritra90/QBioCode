@@ -119,6 +119,11 @@ CPU_SENSITIVE = ("task.", "mfe.hubs.", "mfe.density", "mfe.cls_coef", "mfe.n3.",
 SIDECARS = {"oof": ["data_key", "model", "row_id"],
             "trials": ["data_key", "model", "trial"],
             "val_predictions": ["data_key", "model", "trial", "row_id"]}
+#: LOCAL PATCH (tcgameth1): --dataset-eval fs5k. The per-split 5K evaluation files each run
+#: dir carries, and their bookkeeping (non-measure) columns.
+FS5K_KINDS = ("scaled", "unscaled")
+FS5K_META = ("Dataset", "iteration", "repeat", "fold", "side", "scaling", "n_rows",
+             "n_features", "selection_matches_job")
 
 
 def _disagreement(frame, cols):
@@ -162,6 +167,14 @@ def main():
     ap.add_argument("--strict-characteristics", action="store_true",
                     help="fail on a disagreement in ANY characteristic column, including "
                          "the CPU-sensitive ones (CPU_SENSITIVE)")
+    # LOCAL PATCH (tcgameth1, 2026-11-27): the dataset-level evaluation to collate.
+    # 'raw' (default) is the original behaviour: RawDataEvaluation.csv, one row per dataset.
+    # 'fs5k' is for runs whose jobs skipped the raw evaluation (QBC_SKIP_RAW_EVAL=1) and
+    # carry FS5kEvaluation_{scaled,unscaled}.csv instead: evaluate() on each split's top-5K
+    # training fold, one row per (Dataset, iteration). The same checks apply, keyed by
+    # (Dataset, iteration) instead of Dataset, and their columns drive the feature check.
+    ap.add_argument("--dataset-eval", choices=["raw", "fs5k"], default="raw",
+                    help="dataset-level evaluation to collate (default raw)")
     args = ap.parse_args()
 
     if os.path.abspath(args.out_dir).startswith(os.path.abspath(args.runs_dir) + os.sep):
@@ -171,6 +184,7 @@ def main():
         sys.exit(f"no configs under {args.runs_dir}")
 
     manifest, frames, raws, pkls, problems = [], [], [], [], []
+    fs5k = {kind: [] for kind in FS5K_KINDS}
     sidecars = {name: [] for name in SIDECARS}
     for p in paths:
         cfg = read_config(p)
@@ -188,6 +202,12 @@ def main():
                         for name in SIDECARS}
         if "split_mode" in frame.columns and not set(TIEBREAK_COLUMNS) <= set(frame.columns):
             frame = attach_tiebreak(frame, job_sidecars, cfg["config"])
+        # LOCAL PATCH (tcgameth1): name the job config on every row, first column, as the
+        # sidecars below already carry it -- so a collated row traces straight to its job's
+        # config and run directory (collate_manifest.csv) without inferring it.
+        if "config" not in frame.columns:
+            frame = pd.concat([pd.Series(cfg["config"], index=frame.index, name="config"),
+                               frame], axis=1)
         frames.append(frame)
         raw = os.path.join(run_dir, "RawDataEvaluation.csv")
         if os.path.exists(raw):
@@ -198,10 +218,23 @@ def main():
             r = pd.concat([r, pd.Series(cfg["config"], index=r.index, name="__config")],
                           axis=1)
             raws.append(r)
+        if args.dataset_eval == "fs5k":
+            for kind in FS5K_KINDS:
+                f = os.path.join(run_dir, f"FS5kEvaluation_{kind}.csv")
+                if not os.path.exists(f):
+                    problems.append(f"{cfg['config']}: no FS5kEvaluation_{kind}.csv in {run_dir}")
+                    continue
+                r = pd.read_csv(f, keep_default_na=True)
+                fs5k[kind].append(pd.concat(
+                    [r, pd.Series(cfg["config"], index=r.index, name="__config")], axis=1))
         pk = os.path.join(run_dir, "results.pkl")
         if os.path.exists(pk):
             with open(pk, "rb") as fh:
-                pkls.extend(pickle.load(fh))
+                # LOCAL PATCH (tcgameth1): tag each pass summary with its job config.
+                for entry in pickle.load(fh):
+                    if isinstance(entry, dict):
+                        entry.setdefault("config", cfg["config"])
+                    pkls.append(entry)
         for name in SIDECARS:
             for side in job_sidecars[name]:
                 sidecars[name].append(pd.concat(
@@ -268,6 +301,39 @@ def main():
                                 + ", ".join(f"{k} ({v:.2g})" for k, v in list(bad.items())[:6]))
         rawdf = rawdf.drop_duplicates("Dataset").drop(columns="__config")
 
+    # LOCAL PATCH (tcgameth1): the per-split 5K evaluations, checked as RawDataEvaluation is
+    # (identical in every job that carries them), but per (Dataset, iteration); and every
+    # (Dataset, iteration) in ModelResults must have one.
+    fs5kdf = {}
+    if args.dataset_eval == "fs5k":
+        passes = set(map(tuple, res[["Dataset", "iteration"]].drop_duplicates().values))
+        for kind, parts in fs5k.items():
+            if not parts:
+                problems.append(f"no FS5kEvaluation_{kind}.csv in any run dir")
+                continue
+            df = pd.concat(parts, ignore_index=True)
+            cols = [c for c in df.columns if c not in FS5K_META and c != "__config"]
+            for (ds, it), g in df.groupby(["Dataset", "iteration"]):
+                bad = _disagreement(g, gate(cols))
+                if bad:
+                    problems.append(f"FS5kEvaluation_{kind} of {ds} split {it} differs between "
+                                    f"its jobs: " + ", ".join(f"{k} ({v:.2g})"
+                                                              for k, v in list(bad.items())[:6]))
+            if not df["selection_matches_job"].astype(bool).all():
+                problems.append(f"FS5kEvaluation_{kind}: a 5K selection did not match its job")
+            df = df.drop_duplicates(["Dataset", "iteration"]).drop(columns="__config")
+            df = df.sort_values(["Dataset", "iteration"]).reset_index(drop=True)
+            have = set(map(tuple, df[["Dataset", "iteration"]].values))
+            if have != passes:
+                problems.append(f"FS5kEvaluation_{kind}: (Dataset, iteration) pairs differ from "
+                                f"ModelResults: missing {sorted(passes - have)[:5]}, "
+                                f"extra {sorted(have - passes)[:5]}")
+            print(f"FS5kEvaluation_{kind}: {len(parts)} job files -> {len(df)} "
+                  f"(Dataset, iteration) rows, {len(cols)} measures, identical across jobs")
+            fs5kdf[kind] = df
+            if not raw_cols:
+                raw_cols = cols      # the evaluate() columns: drive the feature check below
+
     # The dataset-characteristic columns of every model row of one (Dataset, embedding,
     # iteration) were computed on that pass's embedded training split, by a different job
     # per model. They must agree.
@@ -308,7 +374,10 @@ def main():
     res.to_csv(os.path.join(args.out_dir, "ModelResults.csv"), index=False)
     if raws:
         rawdf.to_csv(os.path.join(args.out_dir, "RawDataEvaluation.csv"), index=False)
-    tmp = os.path.join(args.out_dir, "results.pkl.tmp")
+    for kind, df in fs5kdf.items():
+        df.to_csv(os.path.join(args.out_dir, f"FS5kEvaluation_{kind}.csv"), index=False)
+        print(f"wrote {len(df)} rows to {args.out_dir}/FS5kEvaluation_{kind}.csv")
+    tmp =os.path.join(args.out_dir, "results.pkl.tmp")
     with open(tmp, "wb") as fh:
         pickle.dump(pkls, fh)
     os.replace(tmp, os.path.join(args.out_dir, "results.pkl"))
