@@ -222,15 +222,18 @@ def fisher_pooled_rho(groups) -> float:
 #: ``run`` values of the two sweeps, and the corpus label each maps to. The corpus, not
 #: the run, is what the analysis conditions on: a later tabular sweep would join
 #: ``tabular`` rather than become a third thing.
-RUN_TO_CORPUS = {"full1": "tabular", "tcga1": "tcga"}
+RUN_TO_CORPUS = {"full1": "tabular", "tcga1": "tcga", "tcgameth1": "tcgameth"}
 
 #: Rows expected per run, asserted on load. A merge that silently writes one corpus --
 #: or a truncated ``to_csv`` -- produces a file that looks analysable and is not; this
 #: project has already had both.
-EXPECTED_ROWS = {"full1": 33990, "tcga1": 6270}
+EXPECTED_ROWS = {"full1": 33990, "tcga1": 6270, "tcgameth1": 6270}
+#: The runs ``ModelResults_merged.csv`` holds. ``ModelResults_merged_meth.csv`` adds
+#: ``tcgameth1`` (TCGA DNA methylation); pass ``runs=`` to load it.
+DEFAULT_RUNS = ("full1", "tcga1")
 
 
-def load_merged(path: Path | str, *, strict: bool = True) -> pd.DataFrame:
+def load_merged(path: Path | str, *, strict: bool = True, runs=DEFAULT_RUNS) -> pd.DataFrame:
     """The merged ``ModelResults`` of both sweeps, validated on the way in.
 
     Args:
@@ -238,6 +241,7 @@ def load_merged(path: Path | str, *, strict: bool = True) -> pd.DataFrame:
         strict: raise when a run's row count differs from :data:`EXPECTED_ROWS`, when a
             run is missing, or when any row lacks a model. Pass False only to inspect a
             file you already know is incomplete.
+        runs: the runs the file must hold, exactly (default :data:`DEFAULT_RUNS`).
 
     Returns:
         The frame, plus ``side`` (quantum/classical), ``family`` (for
@@ -254,11 +258,12 @@ def load_merged(path: Path | str, *, strict: bool = True) -> pd.DataFrame:
                         "two corpora cannot be told apart")
     else:
         counts = df["run"].value_counts(dropna=False).to_dict()
-        for run, expected in EXPECTED_ROWS.items():
+        wanted = {run: EXPECTED_ROWS[run] for run in runs}
+        for run, expected in wanted.items():
             got = int(counts.get(run, 0))
             if got != expected:
                 problems.append(f"run {run!r}: {got} rows, expected {expected}")
-        unknown = set(counts) - set(EXPECTED_ROWS)
+        unknown = set(counts) - set(wanted)
         if unknown:
             problems.append(f"unexpected run value(s) {unknown}")
     for column in ("model", "iteration", "Dataset"):

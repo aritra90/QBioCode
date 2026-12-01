@@ -38,6 +38,9 @@ Campaigns (--campaign):
         14-23-feature datasets run unembedded where the baseline embedded them -- so it is
         paired on the SPLIT, (Dataset, iteration): same manifest, data and test rows. The
         classical rows carry no measurement and are labelled ``<model>@d24``.
+  methqt  tcgameth1-qt-*: the qt re-run on the methylation Region A cohorts, same splits and
+        embeddings as tcgameth1; classical rows (if run) labelled ``<model>@methqt``. Paired
+        on the whole cell; use ``--baseline ModelResults_merged_meth.csv``.
   d48   full1-d48-* / tcga1-d48-*: the same at --n-components 48, for the d24 candidates.
         Datasets narrower than 48 (pc3, backache) run unembedded at full width. Paired and
         labelled as d24 (``<model>@d48``).
@@ -50,13 +53,16 @@ import pandas as pd
 
 def campaign_runs(campaign):
     """{run id: (corpus, measurement)} of one campaign."""
-    return {f"{corpus_run}-{campaign}-{tag}": (corpus, measurement)
-            for corpus_run, corpus in (("full1", "tabular"), ("tcga1", "tcga"))
-            for tag, measurement in (("rdm1", "rdm1"), ("rdm2nn", "rdm2_nn"),
-                                     ("rdm2", "rdm2"))}
+    corpora = ((("tcgameth1", "tcgameth"),) if campaign == "methqt"
+               else (("full1", "tabular"), ("tcga1", "tcga")))
+    tag = "qt" if campaign == "methqt" else campaign
+    return {f"{corpus_run}-{tag}-{m_tag}": (corpus, measurement)
+            for corpus_run, corpus in corpora
+            for m_tag, measurement in (("rdm1", "rdm1"), ("rdm2nn", "rdm2_nn"),
+                                       ("rdm2", "rdm2"))}
 
 
-CAMPAIGNS = ("qt", "d24", "d48")
+CAMPAIGNS = ("qt", "d24", "d48", "methqt")
 RUNS = campaign_runs("qt")
 QUANTUM_PREFIXES = ("pqk", "qpl")
 CELL = ["Dataset", "embeddings", "iteration"]
@@ -79,7 +85,8 @@ def main():
     unknown = sorted(set(args.runs) - set(runs))
     if unknown:
         ap.error(f"not runs of campaign {args.campaign!r}: {unknown}; it has {list(runs)}")
-    pair_on = CELL if args.campaign == "qt" else ["Dataset", "iteration"]
+    # qt and methqt re-use their baseline's embeddings, so they pair on the whole cell.
+    pair_on = CELL if args.campaign in ("qt", "methqt") else ["Dataset", "iteration"]
 
     frames, problems = [], []
     for run in args.runs:
