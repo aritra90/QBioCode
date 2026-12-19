@@ -112,7 +112,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if n:
         print(f"\n--- the {n} dataset(s) in Region A ---")
-        print(table[inside.values][["mean_arm_score", "delta"]].round(4).to_string())
+        # Selected on the column, not on `inside`: `table` has been sorted, so a boolean
+        # array built from the unsorted frame would be applied POSITIONALLY and name the
+        # wrong rows -- with the right count, which is what makes it hard to see.
+        print(table[table["region_a"]][["mean_arm_score", "delta"]].round(4).to_string())
+        shown = table[table["region_a"]]
+        assert (shown.mean_arm_score <= ACC_MAX).all() and (shown.delta.abs() <= DELTA_BAND).all(), (
+            "a listed dataset is outside the box -- the mask and the table disagree")
 
     if args.write_ids:
         ids = sorted(place.index[inside].str.replace(".csv", "", regex=False))
